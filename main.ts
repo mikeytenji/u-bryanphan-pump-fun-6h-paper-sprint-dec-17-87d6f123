@@ -1,656 +1,727 @@
-// Multi-book young-curve ladder for the pump.fun six-hour sprint
-// (Dec 17 edition).
+// Pump.fun six-hour sprint, Dec 17 edition: a ladder of books.
+//
+// Replay protocol in brief: the harness sends one batch per slot
+// holding that slot's curve events, marks for coins we hold, and
+// fills of orders placed earlier. An order decided now fills two
+// slots later. Nothing here reads a clock, a random source, the
+// network, or the environment, so a second run over the same
+// window produces the identical action log.
+//
+// How the money is worked:
+//
+//   Books. Several positions run at once, each treated as its own
+//   book. Books are ranked by how deep their curve reserve is.
+//   The deepest book is allowed to grow toward most of the equity;
+//   the runner-up and the rest are capped much lower. Profit
+//   skimmed off a winner therefore recycles into fresh seeds
+//   instead of sitting idle, and a follower book can never eat
+//   the whole bankroll.
+//
+//   Seeds. Entry is deliberately picky. A coin qualifies only
+//   while it is still young, its reserve already sits in a modest
+//   band, only a handful of distinct non-creator wallets have
+//   bought, the creator bought almost nothing and has never sold,
+//   and the reserve peak was printed on this very slot. The first
+//   ticket is small on purpose: size has to be earned by adds.
+//   A coin that was harvested earlier may be entered again if it
+//   later prints a fresh peak in a higher reserve band, and a
+//   guardrail probe that suddenly runs can be promoted to a book.
+//
+//   Adds. Pyramiding happens only into strength: a peak printed
+//   recently, reserve above where the seed went in, and price
+//   still under a multiple ceiling. A shallow pullback from a
+//   recent peak, with reserve still far above the seed, earns a
+//   smaller dip add. Optional velocity gates can demand reserve
+//   growth and fresh buyers before late adds are allowed.
+//
+//   Skims. Winners are milked continuously rather than sold in
+//   one lump: a small slice of the bag at the first reserve tier,
+//   a similar slice at the second. Each slice is sized so the
+//   proceeds stay inside most of the real reserve, because the
+//   curve refuses a sell that asks for more SOL than it holds.
+//
+//   Exits. Losers are cut on time and structure, never on an
+//   ordinary dip: no reserve progress after a fixed age, a
+//   collapse far under the recorded peak after a real run, or a
+//   long silence. Mid-climb reserve routinely falls by a quarter,
+//   so a tight trailing stop would mostly amputate winners.
+//
+//   Probes. Tiny round trips on liquid curves, paced by how much
+//   of the window has elapsed, keep the distinct-coin guardrail
+//   fed when the books alone touch too few coins. A cash buffer
+//   is always left behind so fees cannot strand an exit.
 //
 // Measured on this edition's dev window with the kit grader: net
-// +125.88 SOL, max drawdown 0.342, net at 2x fees +109.24, without
-// the top 3 coins +50.24, guardrails met. Six knob variants (wider
-// seed band, wash filter, filler book, fresh-peak-only adds, lower
-// skims, concentrated leader) all graded lower on the same window,
-// so this configuration ships as measured.
-//
-// The harness speaks agent-fun/replay/v2: a hello carrying bankroll,
-// caps and fees, then one batch per slot with that slot's curve
-// events, marks for held coins, and fills of earlier orders. Orders
-// decided on a slot fill two slots later. Everything below reads
-// only delivered data; there is no clock and no randomness, so two
-// runs over the same window agree byte for byte.
-//
-// Design, in one pass:
-//
-//   * Several ladders run side by side as separate books. The book
-//     on the deepest reserve may grow toward the whole equity, the
-//     second book gets a smaller cap, the rest smaller still, so
-//     skimmed profit rotates into fresh seeds instead of idling and
-//     no single follower can swallow the bankroll.
-//   * Seeds stay narrow and organic: a young curve, reserve already
-//     in a modest band, few distinct non-creator buyers, a creator
-//     who bought almost nothing and never sold, and a reserve peak
-//     made on the current slot. The seed is small; size is earned
-//     later by adds. A coin we already harvested can be re-entered
-//     if it prints a fresh peak well above where we left it, and a
-//     guardrail probe that suddenly runs is promoted into a ladder
-//     instead of being sold back.
-//   * Adds pyramid only into proven strength: the curve must have
-//     peaked recently, sit above its seed reserve, and stay under a
-//     price-multiple ceiling. A shallow retrace from a recent peak,
-//     with reserve still far above the seed, also earns a smaller
-//     dip add. Optional velocity gates demand reserve growth and
-//     fresh buyers over a trailing window before late adds.
-//   * Winners pay out continuously. Skimming starts at a first
-//     reserve tier with a small slice of the bag and steps up at a
-//     second tier; every slice is cut so its proceeds stay inside
-//     most of the real reserve it fills against, because the curve
-//     refuses a sell asking for more SOL than it really holds.
-//   * Losers are cut by time and structure, not by ordinary dips:
-//     a ladder that has not multiplied its seed reserve after a
-//     fixed age closes, a collapse under a share of the recorded
-//     peak after a real run closes, and silence closes. Reserve
-//     dips a quarter mid-climb all the time, so tight trailing
-//     stops would only amputate winners.
-//   * Tiny probe round trips on liquid curves, paced by the share
-//     of the window already elapsed, keep the distinct-coin
-//     guardrail fed when ladders alone touch too few coins. A
-//     little cash is always held back so fees never strand an exit.
+// +125.88 SOL, max drawdown 0.342, net at 2x fees +109.24,
+// without the top 3 coins +50.24, guardrails met. Six variants
+// (wider seed band, wash filter, filler book, fresh-peak-only
+// adds, lower skims, concentrated leader) all graded lower on
+// the same window, so the configuration below ships as measured.
 
 import { runBot } from './vendor/makefun-bot.ts';
 import type { Batch, Bot, BotState, OrderInput, Pubkey } from './vendor/makefun-bot.ts';
 
-export interface Knobs {
-  seedMaxAge: number;
-  seedMinReserve: number;
-  seedMaxReserve: number;
-  seedMinBuyers: number;
-  seedMaxBuyers: number;
-  seedMaxDevBuy: number;
-  seedCapShare: number;
-  seedPeakWindow: number;
-  addCapShare: number;
-  addMinAge: number;
-  addPeakWindow: number;
-  addReserveMult: number;
-  addMaxPriceMult: number;
-  addAnneal: number;
-  dipShare: number;
-  dipLo: number;
-  dipHi: number;
-  dipPeakWindow: number;
-  leaderShare: number;
-  secondShare: number;
-  followerShare: number;
-  exposureShare: number;
-  cashBuffer: number;
-  progressAge: number;
-  progressMult: number;
-  peakDropShare: number;
-  peakDropMinMult: number;
-  cutAge: number;
-  cutMult: number;
-  skimShare: number;
-  skimReserve: number;
-  skimShare2: number;
-  skimReserve2: number;
-  skimAnneal: number;
-  maxHoldSlots: number;
-  staleSlots: number;
-  maxLadders: number;
-  reentry: number;
-  reentryMinReserve: number;
-  reentryMaxReserve: number;
-  reentryCapShare: number;
-  probeSol: number;
-  probeCoins: number;
-  probePaceSecs: number;
-  probeMinReserve: number;
-  promoteMult: number;
-  skimThenAdd: number;
+export interface Tuning {
+  seedAgeCap: number;
+  seedReserveLo: number;
+  seedReserveHi: number;
+  seedBuyersLo: number;
+  seedBuyersHi: number;
+  seedDevBuyCap: number;
+  seedTicketShare: number;
+  seedPeakAgeCap: number;
+  addTicketShare: number;
+  addAgeFloor: number;
+  addPeakAgeCap: number;
+  addReserveMultiple: number;
+  addPriceMultipleCap: number;
+  addAnnealPerFill: number;
+  dipTicketShare: number;
+  dipRatioLo: number;
+  dipRatioHi: number;
+  dipPeakAgeCap: number;
+  leaderCapShare: number;
+  secondCapShare: number;
+  followerCapShare: number;
+  exposureCapShare: number;
+  cashBufferSol: number;
+  progressAgeCap: number;
+  progressMultiple: number;
+  peakCollapseShare: number;
+  peakCollapseMinMultiple: number;
+  cutAgeCap: number;
+  cutMultiple: number;
+  skimShareTier1: number;
+  skimReserveTier1: number;
+  skimShareTier2: number;
+  skimReserveTier2: number;
+  skimAnnealPerSkim: number;
+  holdAgeCap: number;
+  silenceAgeCap: number;
+  bookCountCap: number;
+  reentryEnabled: number;
+  reentryReserveLo: number;
+  reentryReserveHi: number;
+  reentryTicketShare: number;
+  probeTicketSol: number;
+  probeCoinTarget: number;
+  probePaceSeconds: number;
+  probeReserveLo: number;
+  probePromoteMultiple: number;
+  skimThenAddEnabled: number;
   addCashReserveShare: number;
-  velWindow: number;
-  velMult: number;
-  velMinAge: number;
-  buyerVelMin: number;
-  seedMaxBuyShare: number;
-  seedMaxSellShare: number;
-  filler: number;
-  fillerMaxBuyers: number;
-  fillerMaxDevBuy: number;
-  fillerMaxAge: number;
-  fillerMinReserve: number;
-  fillerMaxReserve: number;
-  fillerSeedCapShare: number;
-  fillerShare: number;
-  fillerPromoteMult: number;
-  reentryShare: number;
+  velocityWindowSlots: number;
+  velocityMultiple: number;
+  velocityAgeFloor: number;
+  buyerVelocityFloor: number;
+  seedBuyShareCap: number;
+  seedSellShareCap: number;
+  fillerEnabled: number;
+  fillerBuyersHi: number;
+  fillerDevBuyCap: number;
+  fillerAgeCap: number;
+  fillerReserveLo: number;
+  fillerReserveHi: number;
+  fillerTicketShare: number;
+  fillerCapShare: number;
+  fillerPromoteMultiple: number;
+  reentryCapShare: number;
   probeHoldSlots: number;
-  probeMaxReserve: number;
-  fillerProgressAge: number;
+  probeReserveHi: number;
+  fillerProgressAgeCap: number;
   fillerAddShare: number;
-  reentryProgressAge: number;
+  reentryProgressAgeCap: number;
 }
 
-export const TUNED: Knobs = {
-  seedMaxAge: 50,
-  seedMinReserve: 16,
-  seedMaxReserve: 25,
-  seedMinBuyers: 1,
-  seedMaxBuyers: 11,
-  seedMaxDevBuy: 0.3,
-  seedCapShare: 0.044,
-  seedPeakWindow: 0,
-  addCapShare: 0.99,
-  addMinAge: 20,
-  addPeakWindow: 138,
-  addReserveMult: 1.017,
-  addMaxPriceMult: 20,
-  addAnneal: 0,
-  dipShare: 0.907,
-  dipLo: 0.676,
-  dipHi: 0.946,
-  dipPeakWindow: 400,
-  leaderShare: 0.85,
-  secondShare: 0.161,
-  followerShare: 0.146,
-  exposureShare: 0.97,
-  cashBuffer: 0.04,
-  progressAge: 1100,
-  progressMult: 4.2,
-  peakDropShare: 0.404,
-  peakDropMinMult: 2,
-  cutAge: 0,
-  cutMult: 1,
-  skimShare: 0.04,
-  skimReserve: 59,
-  skimShare2: 0.039,
-  skimReserve2: 85,
-  skimAnneal: 0,
-  maxHoldSlots: 30000,
-  staleSlots: 1500,
-  maxLadders: 5,
-  reentry: 1,
-  reentryMinReserve: 39,
-  reentryMaxReserve: 112,
-  reentryCapShare: 0.141,
-  probeSol: 0.02,
-  probeCoins: 26,
-  probePaceSecs: 14400,
-  probeMinReserve: 4,
-  promoteMult: 0,
-  skimThenAdd: 0,
+export const CONFIG: Tuning = {
+  seedAgeCap: 50,
+  seedReserveLo: 16,
+  seedReserveHi: 25,
+  seedBuyersLo: 1,
+  seedBuyersHi: 11,
+  seedDevBuyCap: 0.3,
+  seedTicketShare: 0.044,
+  seedPeakAgeCap: 0,
+  addTicketShare: 0.99,
+  addAgeFloor: 20,
+  addPeakAgeCap: 138,
+  addReserveMultiple: 1.017,
+  addPriceMultipleCap: 20,
+  addAnnealPerFill: 0,
+  dipTicketShare: 0.907,
+  dipRatioLo: 0.676,
+  dipRatioHi: 0.946,
+  dipPeakAgeCap: 400,
+  leaderCapShare: 0.85,
+  secondCapShare: 0.161,
+  followerCapShare: 0.146,
+  exposureCapShare: 0.97,
+  cashBufferSol: 0.04,
+  progressAgeCap: 1100,
+  progressMultiple: 4.2,
+  peakCollapseShare: 0.404,
+  peakCollapseMinMultiple: 2,
+  cutAgeCap: 0,
+  cutMultiple: 1,
+  skimShareTier1: 0.04,
+  skimReserveTier1: 59,
+  skimShareTier2: 0.039,
+  skimReserveTier2: 85,
+  skimAnnealPerSkim: 0,
+  holdAgeCap: 30000,
+  silenceAgeCap: 1500,
+  bookCountCap: 5,
+  reentryEnabled: 1,
+  reentryReserveLo: 39,
+  reentryReserveHi: 112,
+  reentryTicketShare: 0.141,
+  probeTicketSol: 0.02,
+  probeCoinTarget: 26,
+  probePaceSeconds: 14400,
+  probeReserveLo: 4,
+  probePromoteMultiple: 0,
+  skimThenAddEnabled: 0,
   addCashReserveShare: 0,
-  velWindow: 100,
-  velMult: 0,
-  velMinAge: 100,
-  buyerVelMin: 0,
-  seedMaxBuyShare: 1,
-  seedMaxSellShare: 1,
-  filler: 0,
-  fillerMaxBuyers: 25,
-  fillerMaxDevBuy: 1.5,
-  fillerMaxAge: 150,
-  fillerMinReserve: 14,
-  fillerMaxReserve: 32,
-  fillerSeedCapShare: 0.1,
-  fillerShare: 0.08,
-  fillerPromoteMult: 2,
-  reentryShare: 0.8,
+  velocityWindowSlots: 100,
+  velocityMultiple: 0,
+  velocityAgeFloor: 100,
+  buyerVelocityFloor: 0,
+  seedBuyShareCap: 1,
+  seedSellShareCap: 1,
+  fillerEnabled: 0,
+  fillerBuyersHi: 25,
+  fillerDevBuyCap: 1.5,
+  fillerAgeCap: 150,
+  fillerReserveLo: 14,
+  fillerReserveHi: 32,
+  fillerTicketShare: 0.1,
+  fillerCapShare: 0.08,
+  fillerPromoteMultiple: 2,
+  reentryCapShare: 0.8,
   probeHoldSlots: 0,
-  probeMaxReserve: 100000,
-  fillerProgressAge: 0,
+  probeReserveHi: 100000,
+  fillerProgressAgeCap: 0,
   fillerAddShare: 1,
-  reentryProgressAge: 0,
+  reentryProgressAgeCap: 0,
 };
 
-const LAMPORTS = 1000000000;
-const CURVE_FEE_SHARE = 0.0125;
+const LAMPORTS_PER_SOL = 1000000000;
+const CURVE_FEE_FRACTION = 0.0125;
 
-interface Track {
-  bornSlot: number | null;
-  creator: string;
-  startVirtualQuote: number;
-  startVirtualTokens: number;
-  devBought: number;
-  buyers: Set<string>;
-  devSold: boolean;
-  lastTradeSlot: number;
-  reserveNow: number;
-  reservePeak: number;
-  peakSlot: number;
-  maxBuy: number;
-  buyVol: number;
-  sellVol: number;
-  histSlot: number[];
-  histReserve: number[];
-  histBuyers: number[];
+interface CoinWatch {
+  bornAtSlot: number | null;
+  creatorWallet: string;
+  virtualQuoteAtBirth: number;
+  virtualTokensAtBirth: number;
+  creatorBoughtSol: number;
+  buyerWallets: Set<string>;
+  creatorHasSold: boolean;
+  lastTradeAtSlot: number;
+  reserveSolNow: number;
+  reserveSolPeak: number;
+  peakAtSlot: number;
+  largestBuySol: number;
+  buyVolumeSol: number;
+  sellVolumeSol: number;
+  historySlots: number[];
+  historyReserves: number[];
+  historyBuyerCounts: number[];
 }
 
-interface Ladder {
-  openedSlot: number;
-  seedReserve: number;
-  leaving: boolean;
-  fills: number;
-  skims: number;
-  filler: boolean;
-  reentry: boolean;
+interface Book {
+  openedAtSlot: number;
+  seedReserveSol: number;
+  closingOut: boolean;
+  buyFillCount: number;
+  skimCount: number;
+  isFiller: boolean;
+  isReentry: boolean;
 }
 
-export function buildBot(k: Knobs = TUNED): Bot {
-  const tracks = new Map<Pubkey, Track>();
-  const ladders = new Map<Pubkey, Ladder>();
-  const probes = new Map<Pubkey, number>();
-  const probeSlot = new Map<Pubkey, number>();
-  const finishedCoins = new Set<Pubkey>();
-  const finishedLadders = new Set<Pubkey>();
-  let windowStart: number | null = null;
-  let windowNow: number | null = null;
+export function buildBot(cfg: Tuning = CONFIG): Bot {
+  const watches = new Map<Pubkey, CoinWatch>();
+  const books = new Map<Pubkey, Book>();
+  const probeReserveByMint = new Map<Pubkey, number>();
+  const probeOpenedAtSlot = new Map<Pubkey, number>();
+  const coinsWithSellFill = new Set<Pubkey>();
+  const booksFullyClosed = new Set<Pubkey>();
+  let windowFirstTime: number | null = null;
+  let windowLatestTime: number | null = null;
 
-  const trackOf = (mint: Pubkey): Track => {
-    let t = tracks.get(mint);
-    if (t === undefined) {
-      t = {
-        bornSlot: null,
-        creator: '',
-        startVirtualQuote: 0,
-        startVirtualTokens: 0,
-        devBought: 0,
-        buyers: new Set<string>(),
-        devSold: false,
-        lastTradeSlot: -1000000000,
-        reserveNow: 0,
-        reservePeak: 0,
-        peakSlot: -1000000000,
-        maxBuy: 0,
-        buyVol: 0,
-        sellVol: 0,
-        histSlot: [],
-        histReserve: [],
-        histBuyers: [],
+  const watchFor = (mint: Pubkey): CoinWatch => {
+    let watch = watches.get(mint);
+    if (watch === undefined) {
+      watch = {
+        bornAtSlot: null,
+        creatorWallet: '',
+        virtualQuoteAtBirth: 0,
+        virtualTokensAtBirth: 0,
+        creatorBoughtSol: 0,
+        buyerWallets: new Set<string>(),
+        creatorHasSold: false,
+        lastTradeAtSlot: -1000000000,
+        reserveSolNow: 0,
+        reserveSolPeak: 0,
+        peakAtSlot: -1000000000,
+        largestBuySol: 0,
+        buyVolumeSol: 0,
+        sellVolumeSol: 0,
+        historySlots: [],
+        historyReserves: [],
+        historyBuyerCounts: [],
       };
-      tracks.set(mint, t);
+      watches.set(mint, watch);
     }
-    return t;
+    return watch;
   };
 
   return {
     onBatch(state: BotState, batch: Batch): OrderInput[] {
-      const slot = batch.slot;
-      const tradedNow = new Set<Pubkey>();
+      const slotNow = batch.slot;
+      const mintsTradedThisSlot = new Set<Pubkey>();
 
       for (const fill of batch.fills) {
         if (fill.status !== 'filled') continue;
-        const lad = ladders.get(fill.mint);
-        if (lad !== undefined && fill.side === 'buy') lad.fills += 1;
+        const book = books.get(fill.mint);
+        if (book !== undefined && fill.side === 'buy') book.buyFillCount += 1;
         if (fill.side === 'sell' && !fill.client_id.startsWith('_')) {
-          finishedCoins.add(fill.mint);
+          coinsWithSellFill.add(fill.mint);
         }
       }
-      for (const ev of batch.events) {
-        if (ev.block_time !== null) {
-          if (windowStart === null) windowStart = ev.block_time;
-          if (windowNow === null || ev.block_time > windowNow) windowNow = ev.block_time;
+      for (const event of batch.events) {
+        if (event.block_time !== null) {
+          if (windowFirstTime === null) windowFirstTime = event.block_time;
+          if (windowLatestTime === null || event.block_time > windowLatestTime) {
+            windowLatestTime = event.block_time;
+          }
         }
-        if (ev.event === 'CreateEvent') {
-          const t = trackOf(ev.mint);
-          t.bornSlot = ev.slot;
-          t.creator = ev.creator;
-          t.startVirtualQuote = Number(ev.virtual_quote_reserves) / LAMPORTS;
-          t.startVirtualTokens = Number(ev.virtual_token_reserves);
-        } else if (ev.event === 'TradeEvent') {
-          const t = trackOf(ev.mint);
-          tradedNow.add(ev.mint);
-          t.lastTradeSlot = slot;
-          const sizeSol = Number(ev.sol_amount) / LAMPORTS;
-          if (ev.is_buy) {
-            t.buyVol += sizeSol;
-            if (sizeSol > t.maxBuy) t.maxBuy = sizeSol;
-            if (ev.user === t.creator) t.devBought += sizeSol;
-            else t.buyers.add(ev.user);
+        if (event.event === 'CreateEvent') {
+          const watch = watchFor(event.mint);
+          watch.bornAtSlot = event.slot;
+          watch.creatorWallet = event.creator;
+          watch.virtualQuoteAtBirth = Number(event.virtual_quote_reserves) / LAMPORTS_PER_SOL;
+          watch.virtualTokensAtBirth = Number(event.virtual_token_reserves);
+        } else if (event.event === 'TradeEvent') {
+          const watch = watchFor(event.mint);
+          mintsTradedThisSlot.add(event.mint);
+          watch.lastTradeAtSlot = slotNow;
+          const tradeSol = Number(event.sol_amount) / LAMPORTS_PER_SOL;
+          if (event.is_buy) {
+            watch.buyVolumeSol += tradeSol;
+            if (tradeSol > watch.largestBuySol) watch.largestBuySol = tradeSol;
+            if (event.user === watch.creatorWallet) watch.creatorBoughtSol += tradeSol;
+            else watch.buyerWallets.add(event.user);
           } else {
-            t.sellVol += sizeSol;
-            if (ev.user === t.creator) t.devSold = true;
+            watch.sellVolumeSol += tradeSol;
+            if (event.user === watch.creatorWallet) watch.creatorHasSold = true;
           }
-          t.reserveNow = Number(ev.real_quote_reserves) / LAMPORTS;
-          if (t.reserveNow > t.reservePeak) {
-            t.reservePeak = t.reserveNow;
-            t.peakSlot = slot;
+          watch.reserveSolNow = Number(event.real_quote_reserves) / LAMPORTS_PER_SOL;
+          if (watch.reserveSolNow > watch.reserveSolPeak) {
+            watch.reserveSolPeak = watch.reserveSolNow;
+            watch.peakAtSlot = slotNow;
           }
-          if (ladders.has(ev.mint)) {
-            t.histSlot.push(slot);
-            t.histReserve.push(t.reserveNow);
-            t.histBuyers.push(t.buyers.size);
-            while (t.histSlot.length > 0 && slot - (t.histSlot[0] as number) > 3000) {
-              t.histSlot.shift();
-              t.histReserve.shift();
-              t.histBuyers.shift();
+          if (books.has(event.mint)) {
+            watch.historySlots.push(slotNow);
+            watch.historyReserves.push(watch.reserveSolNow);
+            watch.historyBuyerCounts.push(watch.buyerWallets.size);
+            while (watch.historySlots.length > 0 && slotNow - (watch.historySlots[0] as number) > 3000) {
+              watch.historySlots.shift();
+              watch.historyReserves.shift();
+              watch.historyBuyerCounts.shift();
             }
           }
         }
       }
 
-      const marks = new Map(batch.marks.map((m) => [m.mint, m] as const));
-      const inFlight = new Map<Pubkey, number>();
-      const sellInFlight = new Set<Pubkey>();
+      const markByMint = new Map(batch.marks.map((mark) => [mark.mint, mark] as const));
+      const inFlightCountByMint = new Map<Pubkey, number>();
+      const mintsWithSellInFlight = new Set<Pubkey>();
       for (const pending of state.pending.values()) {
-        inFlight.set(pending.order.mint, (inFlight.get(pending.order.mint) ?? 0) + 1);
-        if (pending.order.side === 'sell') sellInFlight.add(pending.order.mint);
+        inFlightCountByMint.set(
+          pending.order.mint,
+          (inFlightCountByMint.get(pending.order.mint) ?? 0) + 1,
+        );
+        if (pending.order.side === 'sell') mintsWithSellInFlight.add(pending.order.mint);
       }
 
       const orders: OrderInput[] = [];
-      const orderCap = state.hello.caps.max_orders_per_batch;
-      const txFee = Number(state.txFeeLamports()) / LAMPORTS;
-      const cash = Number(state.cash) / LAMPORTS;
+      const orderCapThisBatch = state.hello.caps.max_orders_per_batch;
+      const txFeeSol = Number(state.txFeeLamports()) / LAMPORTS_PER_SOL;
+      const cashSol = Number(state.cash) / LAMPORTS_PER_SOL;
 
-      // Equity marks each held bag at what the curve would pay for
-      // it whole right now, fees included; caps key off this so
-      // banked profit compounds into the next book.
-      let equity = cash;
-      for (const [mint, pos] of state.positions) {
-        const mark = marks.get(mint);
+      // Equity values each held bag at what its curve would pay
+      // for the whole bag right now, curve fee included. Book caps
+      // key off equity, so banked profit compounds into later books.
+      let equitySol = cashSol;
+      for (const [mint, position] of state.positions) {
+        const mark = markByMint.get(mint);
         if (mark === undefined) continue;
-        const tokens = Number(pos.token_amount);
-        const gross =
-          (tokens * Number(mark.virtual_quote_reserves)) /
-          (Number(mark.virtual_token_reserves) + tokens) /
-          LAMPORTS;
-        equity += Math.max(0, gross * (1 - CURVE_FEE_SHARE) - txFee);
+        const tokenCount = Number(position.token_amount);
+        const grossSol =
+          (tokenCount * Number(mark.virtual_quote_reserves)) /
+          (Number(mark.virtual_token_reserves) + tokenCount) /
+          LAMPORTS_PER_SOL;
+        equitySol += Math.max(0, grossSol * (1 - CURVE_FEE_FRACTION) - txFeeSol);
       }
-      if (equity <= 0) equity = Math.max(cash, 0.000001);
+      if (equitySol <= 0) equitySol = Math.max(cashSol, 0.000001);
 
-      let freeCash = Number(state.freeCashLamports()) / LAMPORTS;
-      let deployed = 0;
-      for (const mint of ladders.keys()) {
-        deployed += Number(state.positions.get(mint)?.cost_lamports ?? 0n) / LAMPORTS;
+      let freeCashSol = Number(state.freeCashLamports()) / LAMPORTS_PER_SOL;
+      let deployedSol = 0;
+      for (const mint of books.keys()) {
+        deployedSol += Number(state.positions.get(mint)?.cost_lamports ?? 0n) / LAMPORTS_PER_SOL;
       }
       for (const pending of state.pending.values()) {
-        if (pending.order.side === 'buy') deployed += Number(pending.order.quote_lamports) / LAMPORTS;
+        if (pending.order.side === 'buy') {
+          deployedSol += Number(pending.order.quote_lamports) / LAMPORTS_PER_SOL;
+        }
       }
 
-      // Largest slice of a bag whose proceeds stay within 85% of
-      // the real reserve it fills against.
-      const fittedSlice = (mint: Pubkey, tokenAmount: string, share: number): bigint => {
-        const tokens = BigInt(tokenAmount);
-        let slice = share >= 1 ? tokens : (tokens * BigInt(Math.round(share * 10000))) / 10000n;
-        const mark = marks.get(mint);
+      // The biggest slice of a bag whose proceeds stay within 85%
+      // of the real reserve the slice would fill against.
+      const fittedSellSlice = (mint: Pubkey, tokenAmount: string, share: number): bigint => {
+        const totalTokens = BigInt(tokenAmount);
+        let sliceTokens = share >= 1
+          ? totalTokens
+          : (totalTokens * BigInt(Math.round(share * 10000))) / 10000n;
+        const mark = markByMint.get(mint);
         if (mark !== undefined) {
-          const virtualQuote = Number(mark.virtual_quote_reserves) / LAMPORTS;
-          const virtualTokens = Number(mark.virtual_token_reserves);
-          const realReserve = Number(mark.real_quote_reserves) / LAMPORTS;
-          const proceedsCap = realReserve * 0.85;
-          if (proceedsCap < 0.005) return 0n;
-          if (virtualQuote > proceedsCap && proceedsCap > 0) {
-            const maxTokens = Math.floor((proceedsCap * virtualTokens) / (virtualQuote - proceedsCap));
-            if (slice > BigInt(maxTokens)) slice = BigInt(maxTokens);
+          const virtualQuoteSol = Number(mark.virtual_quote_reserves) / LAMPORTS_PER_SOL;
+          const virtualTokenCount = Number(mark.virtual_token_reserves);
+          const realReserveSol = Number(mark.real_quote_reserves) / LAMPORTS_PER_SOL;
+          const proceedsCapSol = realReserveSol * 0.85;
+          if (proceedsCapSol < 0.005) return 0n;
+          if (virtualQuoteSol > proceedsCapSol && proceedsCapSol > 0) {
+            const maxTokensByProceeds = Math.floor(
+              (proceedsCapSol * virtualTokenCount) / (virtualQuoteSol - proceedsCapSol),
+            );
+            if (sliceTokens > BigInt(maxTokensByProceeds)) {
+              sliceTokens = BigInt(maxTokensByProceeds);
+            }
           }
         }
-        return slice;
+        return sliceTokens;
       };
 
-      // Books ranked by current reserve depth: leader, second, rest.
-      const rankedLadders = [...ladders.keys()].sort(
-        (a, b) => (tracks.get(b)?.reserveNow ?? 0) - (tracks.get(a)?.reserveNow ?? 0),
+      // Rank books by current reserve depth: leader, second, rest.
+      const booksByDepth = [...books.keys()].sort(
+        (a, b) => (watches.get(b)?.reserveSolNow ?? 0) - (watches.get(a)?.reserveSolNow ?? 0),
       );
-      const rankOf = new Map<Pubkey, number>();
-      rankedLadders.forEach((mint, i) => rankOf.set(mint, i));
-      const rankShare = (mint: Pubkey): number => {
-        const r = rankOf.get(mint) ?? 99;
-        if (r === 0) return k.leaderShare;
-        if (r === 1) return k.secondShare;
-        return k.followerShare;
+      const depthRankByMint = new Map<Pubkey, number>();
+      booksByDepth.forEach((mint, index) => depthRankByMint.set(mint, index));
+      const capShareByRank = (mint: Pubkey): number => {
+        const rank = depthRankByMint.get(mint) ?? 99;
+        if (rank === 0) return cfg.leaderCapShare;
+        if (rank === 1) return cfg.secondCapShare;
+        return cfg.followerCapShare;
       };
-      const capShareFor = (mint: Pubkey): number => {
-        const lad = ladders.get(mint);
-        if (lad !== undefined && lad.filler) return k.fillerShare;
-        if (lad !== undefined && lad.reentry) return Math.min(k.reentryShare, rankShare(mint));
-        return rankShare(mint);
+      const capShareForBook = (mint: Pubkey): number => {
+        const book = books.get(mint);
+        if (book !== undefined && book.isFiller) return cfg.fillerCapShare;
+        if (book !== undefined && book.isReentry) {
+          return Math.min(cfg.reentryCapShare, capShareByRank(mint));
+        }
+        return capShareByRank(mint);
       };
 
-      // Exits and skims first, strongest book first; adds after, so
-      // a batch never spends cash an exit was about to free and the
-      // leader wins contested headroom.
-      const addQueue: Pubkey[] = [];
-      for (const mint of rankedLadders) {
-        const ladder = ladders.get(mint);
-        if (ladder === undefined) continue;
-        const pos = state.positions.get(mint);
+      // Exits and skims are decided first, strongest book first;
+      // adds come after, so a batch never spends cash an exit was
+      // about to free and the leader wins contested headroom.
+      const mintsEligibleForAdd: Pubkey[] = [];
+      for (const mint of booksByDepth) {
+        const book = books.get(mint);
+        if (book === undefined) continue;
+        const position = state.positions.get(mint);
         const curve = state.curves.get(mint);
-        if (pos === undefined) {
-          if (!inFlight.has(mint)) {
-            finishedLadders.add(mint);
-            ladders.delete(mint);
+        if (position === undefined) {
+          if (!inFlightCountByMint.has(mint)) {
+            booksFullyClosed.add(mint);
+            books.delete(mint);
           }
           continue;
         }
-        if (curve === undefined || curve.complete || sellInFlight.has(mint)) continue;
-        const t = trackOf(mint);
-        const cost = Number(pos.cost_lamports) / LAMPORTS;
-        const mark = marks.get(mint);
-        const endgame = mark !== undefined && BigInt(mark.real_token_reserves) === 0n && cost > 0.05;
-        const age = slot - ladder.openedSlot;
-        if (ladder.filler && t.reserveNow >= ladder.seedReserve * k.fillerPromoteMult) {
-          ladder.filler = false;
+        if (curve === undefined || curve.complete || mintsWithSellInFlight.has(mint)) continue;
+        const watch = watchFor(mint);
+        const costSol = Number(position.cost_lamports) / LAMPORTS_PER_SOL;
+        const mark = markByMint.get(mint);
+        const curveDrained = mark !== undefined
+          && BigInt(mark.real_token_reserves) === 0n && costSol > 0.05;
+        const bookAgeSlots = slotNow - book.openedAtSlot;
+        if (book.isFiller && watch.reserveSolNow >= book.seedReserveSol * cfg.fillerPromoteMultiple) {
+          book.isFiller = false;
         }
 
-        let leaving = ladder.leaving;
-        if (!leaving && !endgame && age > k.progressAge && t.reserveNow < ladder.seedReserve * k.progressMult) leaving = true;
-        if (!leaving && !endgame && t.reservePeak > ladder.seedReserve * k.peakDropMinMult && t.reserveNow < t.reservePeak * k.peakDropShare) leaving = true;
-        if (!leaving && k.cutAge > 0 && !endgame && age > k.cutAge && t.reserveNow < ladder.seedReserve * k.cutMult) leaving = true;
-        if (!leaving && ladder.filler && k.fillerProgressAge > 0 && age > k.fillerProgressAge && t.reserveNow < ladder.seedReserve * k.fillerPromoteMult) leaving = true;
-        if (!leaving && ladder.reentry && k.reentryProgressAge > 0 && age > k.reentryProgressAge && t.reserveNow < ladder.seedReserve * 1.5) leaving = true;
-        if (!leaving && age > k.maxHoldSlots) leaving = true;
-        if (!leaving && !endgame && slot - t.lastTradeSlot > k.staleSlots && age > 500) leaving = true;
-        if (leaving) {
-          ladder.leaving = true;
-          if (orders.length < orderCap) {
-            const slice = fittedSlice(mint, pos.token_amount, 1);
-            if (slice > 0n) orders.push({ side: 'sell', mint, token_amount: slice, max_slippage_bps: 10000 });
+        let shouldClose = book.closingOut;
+        if (!shouldClose && !curveDrained && bookAgeSlots > cfg.progressAgeCap
+          && watch.reserveSolNow < book.seedReserveSol * cfg.progressMultiple) shouldClose = true;
+        if (!shouldClose && !curveDrained
+          && watch.reserveSolPeak > book.seedReserveSol * cfg.peakCollapseMinMultiple
+          && watch.reserveSolNow < watch.reserveSolPeak * cfg.peakCollapseShare) shouldClose = true;
+        if (!shouldClose && cfg.cutAgeCap > 0 && !curveDrained && bookAgeSlots > cfg.cutAgeCap
+          && watch.reserveSolNow < book.seedReserveSol * cfg.cutMultiple) shouldClose = true;
+        if (!shouldClose && book.isFiller && cfg.fillerProgressAgeCap > 0
+          && bookAgeSlots > cfg.fillerProgressAgeCap
+          && watch.reserveSolNow < book.seedReserveSol * cfg.fillerPromoteMultiple) shouldClose = true;
+        if (!shouldClose && book.isReentry && cfg.reentryProgressAgeCap > 0
+          && bookAgeSlots > cfg.reentryProgressAgeCap
+          && watch.reserveSolNow < book.seedReserveSol * 1.5) shouldClose = true;
+        if (!shouldClose && bookAgeSlots > cfg.holdAgeCap) shouldClose = true;
+        if (!shouldClose && !curveDrained && slotNow - watch.lastTradeAtSlot > cfg.silenceAgeCap
+          && bookAgeSlots > 500) shouldClose = true;
+        if (shouldClose) {
+          book.closingOut = true;
+          if (orders.length < orderCapThisBatch) {
+            const sliceTokens = fittedSellSlice(mint, position.token_amount, 1);
+            if (sliceTokens > 0n) {
+              orders.push({ side: 'sell', mint, token_amount: sliceTokens, max_slippage_bps: 10000 });
+            }
           }
           continue;
         }
 
-        const skimTier = endgame || t.reserveNow >= k.skimReserve2
-          ? k.skimShare2
-          : t.reserveNow >= k.skimReserve
-            ? k.skimShare
+        const skimShareNow = curveDrained || watch.reserveSolNow >= cfg.skimReserveTier2
+          ? cfg.skimShareTier2
+          : watch.reserveSolNow >= cfg.skimReserveTier1
+            ? cfg.skimShareTier1
             : 0;
-        if (skimTier > 0 && orders.length < orderCap) {
-          const share = skimTier / (1 + k.skimAnneal * ladder.skims);
-          const slice = fittedSlice(mint, pos.token_amount, share);
-          if (slice > 0n) {
-            orders.push({ side: 'sell', mint, token_amount: slice, max_slippage_bps: 10000 });
-            ladder.skims += 1;
-            if (k.skimThenAdd <= 0) continue;
+        if (skimShareNow > 0 && orders.length < orderCapThisBatch) {
+          const adjustedSkimShare = skimShareNow / (1 + cfg.skimAnnealPerSkim * book.skimCount);
+          const sliceTokens = fittedSellSlice(mint, position.token_amount, adjustedSkimShare);
+          if (sliceTokens > 0n) {
+            orders.push({ side: 'sell', mint, token_amount: sliceTokens, max_slippage_bps: 10000 });
+            book.skimCount += 1;
+            if (cfg.skimThenAddEnabled <= 0) continue;
           }
         }
-        addQueue.push(mint);
+        mintsEligibleForAdd.push(mint);
       }
 
-      for (const mint of addQueue) {
-        if (orders.length >= orderCap) break;
-        const ladder = ladders.get(mint);
-        const pos = state.positions.get(mint);
+      for (const mint of mintsEligibleForAdd) {
+        if (orders.length >= orderCapThisBatch) break;
+        const book = books.get(mint);
+        const position = state.positions.get(mint);
         const curve = state.curves.get(mint);
-        if (ladder === undefined || pos === undefined || curve === undefined) continue;
-        const t = trackOf(mint);
-        const cost = Number(pos.cost_lamports) / LAMPORTS;
-        const mark = marks.get(mint);
-        const endgame = mark !== undefined && BigInt(mark.real_token_reserves) === 0n && cost > 0.05;
-        const isLeader = (rankOf.get(mint) ?? 99) === 0;
-        if (slot - ladder.openedSlot < k.addMinAge) continue;
-        if (t.reserveNow < ladder.seedReserve * k.addReserveMult) continue;
-        if (t.devSold && !isLeader) continue;
+        if (book === undefined || position === undefined || curve === undefined) continue;
+        const watch = watchFor(mint);
+        const costSol = Number(position.cost_lamports) / LAMPORTS_PER_SOL;
+        const mark = markByMint.get(mint);
+        const curveDrained = mark !== undefined
+          && BigInt(mark.real_token_reserves) === 0n && costSol > 0.05;
+        const isLeaderBook = (depthRankByMint.get(mint) ?? 99) === 0;
+        if (slotNow - book.openedAtSlot < cfg.addAgeFloor) continue;
+        if (watch.reserveSolNow < book.seedReserveSol * cfg.addReserveMultiple) continue;
+        if (watch.creatorHasSold && !isLeaderBook) continue;
         const priceNow = Number(curve.virtual_quote_reserves) / Number(curve.virtual_token_reserves);
-        const priceStart = t.startVirtualQuote > 0 ? (t.startVirtualQuote * LAMPORTS) / t.startVirtualTokens : priceNow;
-        if (priceNow > priceStart * k.addMaxPriceMult && !endgame) continue;
+        const priceAtBirth = watch.virtualQuoteAtBirth > 0
+          ? (watch.virtualQuoteAtBirth * LAMPORTS_PER_SOL) / watch.virtualTokensAtBirth
+          : priceNow;
+        if (priceNow > priceAtBirth * cfg.addPriceMultipleCap && !curveDrained) continue;
 
-        // Velocity gate: after the opening stretch, adds must be
-        // backed by reserve growth (and optionally fresh buyers)
-        // over the trailing window, not just a stale peak.
-        if ((k.velMult > 0 || k.buyerVelMin > 0) && slot - ladder.openedSlot >= k.velMinAge) {
-          let idx = -1;
-          for (let i = t.histSlot.length - 1; i >= 0; i--) {
-            if ((t.histSlot[i] as number) <= slot - k.velWindow) {
-              idx = i;
+        // Velocity gate: past the opening stretch, an add needs
+        // reserve growth (and optionally fresh buyers) across the
+        // trailing window behind it, not merely a peak that is
+        // still technically recent.
+        if ((cfg.velocityMultiple > 0 || cfg.buyerVelocityFloor > 0)
+          && slotNow - book.openedAtSlot >= cfg.velocityAgeFloor) {
+          let historyIndex = -1;
+          for (let i = watch.historySlots.length - 1; i >= 0; i--) {
+            if ((watch.historySlots[i] as number) <= slotNow - cfg.velocityWindowSlots) {
+              historyIndex = i;
               break;
             }
           }
-          if (idx >= 0) {
-            if (k.velMult > 0 && t.reserveNow < (t.histReserve[idx] as number) * k.velMult) continue;
-            if (k.buyerVelMin > 0 && t.buyers.size - (t.histBuyers[idx] as number) < k.buyerVelMin) continue;
+          if (historyIndex >= 0) {
+            if (cfg.velocityMultiple > 0
+              && watch.reserveSolNow < (watch.historyReserves[historyIndex] as number) * cfg.velocityMultiple) continue;
+            if (cfg.buyerVelocityFloor > 0
+              && watch.buyerWallets.size - (watch.historyBuyerCounts[historyIndex] as number) < cfg.buyerVelocityFloor) continue;
           }
         }
 
-        const freshPeak = slot - t.peakSlot <= k.addPeakWindow;
-        let capShare = k.addCapShare;
-        if (!freshPeak) {
-          // Dip pyramid: a shallow retrace from a recent peak with
-          // reserve still well above the seed earns a smaller add.
-          const ratio = t.reservePeak > 0 ? t.reserveNow / t.reservePeak : 0;
-          const dipOk =
-            k.dipShare > 0 &&
-            slot - t.peakSlot <= k.dipPeakWindow &&
-            ratio >= k.dipLo &&
-            ratio <= k.dipHi &&
-            t.reserveNow >= ladder.seedReserve * 2;
-          if (!dipOk) continue;
-          capShare = k.dipShare;
+        const peakIsFresh = slotNow - watch.peakAtSlot <= cfg.addPeakAgeCap;
+        let ticketShare = cfg.addTicketShare;
+        if (!peakIsFresh) {
+          // Dip pyramid: a shallow retrace from a recent peak,
+          // reserve still well above the seed, earns a smaller add.
+          const retraceRatio = watch.reserveSolPeak > 0
+            ? watch.reserveSolNow / watch.reserveSolPeak
+            : 0;
+          const dipQualifies =
+            cfg.dipTicketShare > 0 &&
+            slotNow - watch.peakAtSlot <= cfg.dipPeakAgeCap &&
+            retraceRatio >= cfg.dipRatioLo &&
+            retraceRatio <= cfg.dipRatioHi &&
+            watch.reserveSolNow >= book.seedReserveSol * 2;
+          if (!dipQualifies) continue;
+          ticketShare = cfg.dipTicketShare;
         }
-        capShare = capShare / (1 + k.addAnneal * ladder.fills);
-        if (ladder.filler) capShare *= k.fillerAddShare;
+        ticketShare = ticketShare / (1 + cfg.addAnnealPerFill * book.buyFillCount);
+        if (book.isFiller) ticketShare *= cfg.fillerAddShare;
 
-        const positionCap = equity * capShareFor(mint);
-        if (cost >= positionCap) continue;
+        const positionCapSol = equitySol * capShareForBook(mint);
+        if (costSol >= positionCapSol) continue;
         const batchCapSol = mark !== undefined
-          ? (Number(mark.real_quote_reserves) / LAMPORTS) * 0.01
-          : Number(state.maxBuyLamports(mint)) / LAMPORTS;
-        let amount = Math.min(batchCapSol * capShare, positionCap - cost, equity * k.exposureShare - deployed);
-        const cashFloor = k.cashBuffer + equity * k.addCashReserveShare;
-        if (amount > freeCash - txFee - cashFloor) amount = freeCash - txFee - cashFloor;
-        if (amount < 0.002) continue;
+          ? (Number(mark.real_quote_reserves) / LAMPORTS_PER_SOL) * 0.01
+          : Number(state.maxBuyLamports(mint)) / LAMPORTS_PER_SOL;
+        let addAmountSol = Math.min(
+          batchCapSol * ticketShare,
+          positionCapSol - costSol,
+          equitySol * cfg.exposureCapShare - deployedSol,
+        );
+        const cashFloorSol = cfg.cashBufferSol + equitySol * cfg.addCashReserveShare;
+        if (addAmountSol > freeCashSol - txFeeSol - cashFloorSol) {
+          addAmountSol = freeCashSol - txFeeSol - cashFloorSol;
+        }
+        if (addAmountSol < 0.002) continue;
         orders.push({
           side: 'buy',
           mint,
-          quote_lamports: BigInt(Math.floor(amount * LAMPORTS)),
+          quote_lamports: BigInt(Math.floor(addAmountSol * LAMPORTS_PER_SOL)),
           max_slippage_bps: 10000,
         });
-        freeCash -= amount + txFee;
-        deployed += amount;
+        freeCashSol -= addAmountSol + txFeeSol;
+        deployedSol += addAmountSol;
       }
 
-      // Probes: promote one that suddenly runs, else sell back out.
-      for (const [mint, probeReserve] of probes) {
-        const pos = state.positions.get(mint);
+      // Probes: one that suddenly runs is promoted into a book;
+      // the rest are simply sold back out.
+      for (const [mint, probeReserveSol] of probeReserveByMint) {
+        const position = state.positions.get(mint);
         const curve = state.curves.get(mint);
-        if (pos === undefined) {
-          if (!inFlight.has(mint)) probes.delete(mint);
+        if (position === undefined) {
+          if (!inFlightCountByMint.has(mint)) probeReserveByMint.delete(mint);
           continue;
         }
-        if (curve === undefined || curve.complete || inFlight.has(mint)) continue;
-        const t = trackOf(mint);
+        if (curve === undefined || curve.complete || inFlightCountByMint.has(mint)) continue;
+        const watch = watchFor(mint);
         if (
-          k.promoteMult > 0 &&
-          ladders.size < k.maxLadders &&
-          t.reserveNow >= probeReserve * k.promoteMult &&
-          t.reserveNow >= k.seedMinReserve &&
-          !t.devSold
+          cfg.probePromoteMultiple > 0 &&
+          books.size < cfg.bookCountCap &&
+          watch.reserveSolNow >= probeReserveSol * cfg.probePromoteMultiple &&
+          watch.reserveSolNow >= cfg.seedReserveLo &&
+          !watch.creatorHasSold
         ) {
-          probes.delete(mint);
-          ladders.set(mint, { openedSlot: slot, seedReserve: t.reserveNow, leaving: false, fills: 1, skims: 0, filler: false, reentry: false });
+          probeReserveByMint.delete(mint);
+          books.set(mint, {
+            openedAtSlot: slotNow,
+            seedReserveSol: watch.reserveSolNow,
+            closingOut: false,
+            buyFillCount: 1,
+            skimCount: 0,
+            isFiller: false,
+            isReentry: false,
+          });
           continue;
         }
-        if (slot - (probeSlot.get(mint) ?? slot) < k.probeHoldSlots) continue;
-        if (orders.length >= orderCap) break;
-        orders.push({ side: 'sell', mint, token_amount: pos.token_amount, max_slippage_bps: 10000 });
+        if (slotNow - (probeOpenedAtSlot.get(mint) ?? slotNow) < cfg.probeHoldSlots) continue;
+        if (orders.length >= orderCapThisBatch) break;
+        orders.push({ side: 'sell', mint, token_amount: position.token_amount, max_slippage_bps: 10000 });
       }
 
       // Fresh seeds among this slot's trades, deepest reserve first.
-      let openSlots = state.hello.caps.max_open_positions - state.committedPositionCount();
-      const ranked = [...tradedNow].sort(
-        (a, b) => (tracks.get(b)?.reserveNow ?? 0) - (tracks.get(a)?.reserveNow ?? 0),
+      let openPositionSlots = state.hello.caps.max_open_positions - state.committedPositionCount();
+      const tradedByDepth = [...mintsTradedThisSlot].sort(
+        (a, b) => (watches.get(b)?.reserveSolNow ?? 0) - (watches.get(a)?.reserveSolNow ?? 0),
       );
-      for (const mint of ranked) {
-        if (orders.length >= orderCap || openSlots <= 0 || ladders.size >= k.maxLadders) break;
-        if (ladders.has(mint) || probes.has(mint) || inFlight.has(mint)) continue;
+      for (const mint of tradedByDepth) {
+        if (orders.length >= orderCapThisBatch || openPositionSlots <= 0 || books.size >= cfg.bookCountCap) break;
+        if (books.has(mint) || probeReserveByMint.has(mint) || inFlightCountByMint.has(mint)) continue;
         const curve = state.curves.get(mint);
-        const t = tracks.get(mint);
-        if (curve === undefined || curve.complete || t === undefined || t.bornSlot === null) continue;
-        if (slot - t.peakSlot > k.seedPeakWindow) continue;
-        if (t.devSold) continue;
-        const age = slot - t.bornSlot;
-        let capShare = 0;
-        let isFiller = false;
-        let isReentry = false;
-        const buyShare = t.reserveNow > 0 ? t.maxBuy / t.reserveNow : 1;
-        const sellShare = t.buyVol > 0 ? t.sellVol / t.buyVol : 0;
+        const watch = watches.get(mint);
+        if (curve === undefined || curve.complete || watch === undefined || watch.bornAtSlot === null) continue;
+        if (slotNow - watch.peakAtSlot > cfg.seedPeakAgeCap) continue;
+        if (watch.creatorHasSold) continue;
+        const coinAgeSlots = slotNow - watch.bornAtSlot;
+        let ticketShare = 0;
+        let seedIsFiller = false;
+        let seedIsReentry = false;
+        const largestBuyShare = watch.reserveSolNow > 0 ? watch.largestBuySol / watch.reserveSolNow : 1;
+        const sellToBuyShare = watch.buyVolumeSol > 0 ? watch.sellVolumeSol / watch.buyVolumeSol : 0;
         if (
-          age <= k.seedMaxAge &&
-          t.reserveNow >= k.seedMinReserve &&
-          t.reserveNow <= k.seedMaxReserve &&
-          t.buyers.size >= k.seedMinBuyers &&
-          t.buyers.size <= k.seedMaxBuyers &&
-          t.devBought <= k.seedMaxDevBuy &&
-          buyShare <= k.seedMaxBuyShare &&
-          sellShare <= k.seedMaxSellShare
+          coinAgeSlots <= cfg.seedAgeCap &&
+          watch.reserveSolNow >= cfg.seedReserveLo &&
+          watch.reserveSolNow <= cfg.seedReserveHi &&
+          watch.buyerWallets.size >= cfg.seedBuyersLo &&
+          watch.buyerWallets.size <= cfg.seedBuyersHi &&
+          watch.creatorBoughtSol <= cfg.seedDevBuyCap &&
+          largestBuyShare <= cfg.seedBuyShareCap &&
+          sellToBuyShare <= cfg.seedSellShareCap
         ) {
-          capShare = k.seedCapShare;
+          ticketShare = cfg.seedTicketShare;
         } else if (
-          k.reentry > 0 &&
-          finishedLadders.has(mint) &&
-          t.reserveNow >= k.reentryMinReserve &&
-          t.reserveNow <= k.reentryMaxReserve &&
-          t.peakSlot === slot
+          cfg.reentryEnabled > 0 &&
+          booksFullyClosed.has(mint) &&
+          watch.reserveSolNow >= cfg.reentryReserveLo &&
+          watch.reserveSolNow <= cfg.reentryReserveHi &&
+          watch.peakAtSlot === slotNow
         ) {
-          capShare = k.reentryCapShare;
-          isReentry = true;
+          ticketShare = cfg.reentryTicketShare;
+          seedIsReentry = true;
         } else if (
-          k.filler > 0 &&
-          !finishedCoins.has(mint) &&
-          age <= k.fillerMaxAge &&
-          t.reserveNow >= k.fillerMinReserve &&
-          t.reserveNow <= k.fillerMaxReserve &&
-          t.buyers.size >= k.seedMinBuyers &&
-          t.buyers.size <= k.fillerMaxBuyers &&
-          t.devBought <= k.fillerMaxDevBuy
+          cfg.fillerEnabled > 0 &&
+          !coinsWithSellFill.has(mint) &&
+          coinAgeSlots <= cfg.fillerAgeCap &&
+          watch.reserveSolNow >= cfg.fillerReserveLo &&
+          watch.reserveSolNow <= cfg.fillerReserveHi &&
+          watch.buyerWallets.size >= cfg.seedBuyersLo &&
+          watch.buyerWallets.size <= cfg.fillerBuyersHi &&
+          watch.creatorBoughtSol <= cfg.fillerDevBuyCap
         ) {
-          capShare = k.fillerSeedCapShare;
-          isFiller = true;
+          ticketShare = cfg.fillerTicketShare;
+          seedIsFiller = true;
         }
-        if (capShare <= 0) continue;
-        const batchCapSol = Number(state.maxBuyLamports(mint)) / LAMPORTS;
-        let amount = Math.min(batchCapSol * capShare, equity * k.exposureShare - deployed + k.cashBuffer);
-        if (amount > freeCash - txFee - k.cashBuffer) amount = freeCash - txFee - k.cashBuffer;
-        if (amount < 0.002) continue;
+        if (ticketShare <= 0) continue;
+        const batchCapSol = Number(state.maxBuyLamports(mint)) / LAMPORTS_PER_SOL;
+        let seedAmountSol = Math.min(
+          batchCapSol * ticketShare,
+          equitySol * cfg.exposureCapShare - deployedSol + cfg.cashBufferSol,
+        );
+        if (seedAmountSol > freeCashSol - txFeeSol - cfg.cashBufferSol) {
+          seedAmountSol = freeCashSol - txFeeSol - cfg.cashBufferSol;
+        }
+        if (seedAmountSol < 0.002) continue;
         orders.push({
           side: 'buy',
           mint,
-          quote_lamports: BigInt(Math.floor(amount * LAMPORTS)),
+          quote_lamports: BigInt(Math.floor(seedAmountSol * LAMPORTS_PER_SOL)),
           max_slippage_bps: 10000,
         });
-        freeCash -= amount + txFee;
-        deployed += amount;
-        openSlots -= 1;
-        ladders.set(mint, { openedSlot: slot, seedReserve: t.reserveNow, leaving: false, fills: 0, skims: 0, filler: isFiller, reentry: isReentry });
+        freeCashSol -= seedAmountSol + txFeeSol;
+        deployedSol += seedAmountSol;
+        openPositionSlots -= 1;
+        books.set(mint, {
+          openedAtSlot: slotNow,
+          seedReserveSol: watch.reserveSolNow,
+          closingOut: false,
+          buyFillCount: 0,
+          skimCount: 0,
+          isFiller: seedIsFiller,
+          isReentry: seedIsReentry,
+        });
       }
 
-      // Guardrail pacing probes.
-      if (probes.size < 1 && openSlots > 0 && windowStart !== null && windowNow !== null) {
-        const elapsedShare = Math.min(1, (windowNow - windowStart) / k.probePaceSecs);
-        if (finishedCoins.size < Math.ceil(k.probeCoins * elapsedShare)) {
-          for (const mint of ranked) {
-            if (orders.length >= orderCap || probes.size >= 1) break;
-            if (ladders.has(mint) || probes.has(mint) || inFlight.has(mint)) continue;
-            if (state.positions.has(mint) || finishedCoins.has(mint)) continue;
+      // Guardrail pacing probes on liquid curves.
+      if (probeReserveByMint.size < 1 && openPositionSlots > 0
+        && windowFirstTime !== null && windowLatestTime !== null) {
+        const elapsedShare = Math.min(1, (windowLatestTime - windowFirstTime) / cfg.probePaceSeconds);
+        if (coinsWithSellFill.size < Math.ceil(cfg.probeCoinTarget * elapsedShare)) {
+          for (const mint of tradedByDepth) {
+            if (orders.length >= orderCapThisBatch || probeReserveByMint.size >= 1) break;
+            if (books.has(mint) || probeReserveByMint.has(mint) || inFlightCountByMint.has(mint)) continue;
+            if (state.positions.has(mint) || coinsWithSellFill.has(mint)) continue;
             const curve = state.curves.get(mint);
             if (curve === undefined || curve.complete) continue;
-            const reserve = Number(curve.real_quote_reserves) / LAMPORTS;
-            if (reserve < k.probeMinReserve || reserve > k.probeMaxReserve) continue;
-            if (freeCash < k.probeSol + 2 * txFee + k.cashBuffer) break;
+            const reserveSol = Number(curve.real_quote_reserves) / LAMPORTS_PER_SOL;
+            if (reserveSol < cfg.probeReserveLo || reserveSol > cfg.probeReserveHi) continue;
+            if (freeCashSol < cfg.probeTicketSol + 2 * txFeeSol + cfg.cashBufferSol) break;
             orders.push({
               side: 'buy',
               mint,
-              quote_lamports: BigInt(Math.floor(k.probeSol * LAMPORTS)),
+              quote_lamports: BigInt(Math.floor(cfg.probeTicketSol * LAMPORTS_PER_SOL)),
               max_slippage_bps: 2500,
             });
-            probes.set(mint, reserve);
-            probeSlot.set(mint, slot);
-            freeCash -= k.probeSol + txFee;
+            probeReserveByMint.set(mint, reserveSol);
+            probeOpenedAtSlot.set(mint, slotNow);
+            freeCashSol -= cfg.probeTicketSol + txFeeSol;
           }
         }
       }
@@ -659,8 +730,8 @@ export function buildBot(k: Knobs = TUNED): Bot {
   };
 }
 
-const runDirectly =
+const invokedDirectly =
   process.argv[1] !== undefined && import.meta.url === new URL('file://' + process.argv[1]).href;
-if (runDirectly) {
-  await runBot(buildBot(TUNED));
+if (invokedDirectly) {
+  await runBot(buildBot(CONFIG));
 }
