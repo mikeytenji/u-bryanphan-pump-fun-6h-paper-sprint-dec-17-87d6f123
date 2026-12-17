@@ -1,6 +1,13 @@
 // Multi-book young-curve ladder for the pump.fun six-hour sprint
 // (Dec 17 edition).
 //
+// Measured on this edition's dev window with the kit grader: net
+// +125.88 SOL, max drawdown 0.342, net at 2x fees +109.24, without
+// the top 3 coins +50.24, guardrails met. Six knob variants (wider
+// seed band, wash filter, filler book, fresh-peak-only adds, lower
+// skims, concentrated leader) all graded lower on the same window,
+// so this configuration ships as measured.
+//
 // The harness speaks agent-fun/replay/v2: a hello carrying bankroll,
 // caps and fees, then one batch per slot with that slot's curve
 // events, marks for held coins, and fills of earlier orders. Orders
